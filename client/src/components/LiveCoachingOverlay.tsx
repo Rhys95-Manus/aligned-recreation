@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Activity } from "lucide-react";
+import { useLocation } from "wouter";
+import { createCoachingCycle } from "@/lib/coachingCycle";
 import { 
   getCoachingProfile, 
-  evaluateAllMetrics,
-  type MotionCoachingProfile 
+  evaluateAllMetrics
 } from "@/data/coachingCues";
 import {
   evaluateRepPhases,
@@ -23,6 +24,10 @@ interface FeedbackItem {
 
 interface LiveCoachingOverlayProps {
   isActive: boolean;
+  /** Capture identity; a new capture cancels any previous feedback cycle. */
+  ownerId?: number;
+  /** Canonical capture guard, including stops before React's passive cleanup. */
+  isCurrent?: () => boolean;
   currentRep: number;
   totalReps: number;
   audioEnabled?: boolean;
@@ -61,6 +66,8 @@ interface LiveCoachingOverlayProps {
 
 export default function LiveCoachingOverlay({
   isActive,
+  ownerId,
+  isCurrent: captureIsCurrent,
   currentRep,
   totalReps,
   audioEnabled = true,
@@ -74,35 +81,80 @@ export default function LiveCoachingOverlay({
 }: LiveCoachingOverlayProps) {
   const [feedbackState, setFeedbackState] = useState<"analyzing" | "feedback" | "ready">("ready");
   const [currentFeedback, setCurrentFeedback] = useState<FeedbackItem[]>([]);
-  const [coachingProfile, setCoachingProfile] = useState<MotionCoachingProfile | null>(null);
+  const [location] = useLocation();
+  const contextKey = JSON.stringify([
+    motionContext?.category, motionContext?.subcategory, motionContext?.motionName,
+  ]);
+  const latest = useRef({
+    isActive, ownerId, captureIsCurrent, triggerFeedback, location, contextKey,
+    currentRep, totalReps, metrics, motionContext, repFrames,
+    audioEnabled, selectedVoice, volume, onComplete,
+  });
+  // Refresh live guards even before passive cleanup, without making frame-by-frame
+  // metric objects (or callback identities) feedback triggers.
+  latest.current = {
+    isActive, ownerId, captureIsCurrent, triggerFeedback, location, contextKey,
+    currentRep, totalReps, metrics, motionContext, repFrames,
+    audioEnabled, selectedVoice, volume, onComplete,
+  };
+  const epoch = useRef(0);
+  const currentCycle = useRef<ReturnType<typeof createCoachingCycle> | null>(null);
 
-  // Resolve the coaching profile when motion context changes
+  // Navigation/context changes invalidate feedback; do not replay the old rep in
+  // a new motion. A new explicit trigger is required to begin again.
   useEffect(() => {
-    if (motionContext) {
-      const profile = getCoachingProfile(
-        motionContext.category,
-        motionContext.subcategory,
-        motionContext.motionName
-      );
-      setCoachingProfile(profile);
-    } else {
-      // Default to generic if no context
-      const profile = getCoachingProfile("", "", "");
-      setCoachingProfile(profile);
+    currentCycle.current?.cancel();
+    currentCycle.current = null;
+    if (latest.current.isActive && (latest.current.captureIsCurrent?.() ?? true)) {
+      setFeedbackState("ready");
     }
-  }, [motionContext?.category, motionContext?.subcategory, motionContext?.motionName]);
+  }, [location, contextKey]);
+
+  // Muting must also stop a currently queued/speaking owned utterance, without
+  // restarting analysis or cancelling another producer when we own no speech.
+  useEffect(() => {
+    if (!audioEnabled || volume <= 0) currentCycle.current?.stopSpeech();
+  }, [audioEnabled, volume]);
 
   // Trigger feedback cycle whenever triggerFeedback changes
   useEffect(() => {
-    if (isActive && currentRep > 0) {
+    currentCycle.current?.cancel();
+    currentCycle.current = null;
+    const source = latest.current;
+    const cycleEpoch = ++epoch.current;
+    if (source.isActive && source.currentRep > 0 && (source.captureIsCurrent?.() ?? true)) {
+      // Freeze the completed rep, not the continually changing pose/frame array.
+      const snapshot = {
+        ...source,
+        metrics: source.metrics ? { ...source.metrics } : undefined,
+        motionContext: source.motionContext ? { ...source.motionContext } : undefined,
+        repFrames: source.repFrames?.map(frame => ({ ...frame })),
+      };
+      const { currentRep, totalReps, metrics, motionContext, repFrames } = snapshot;
+      const coachingProfile = getCoachingProfile(
+        motionContext?.category ?? "", motionContext?.subcategory ?? "", motionContext?.motionName ?? ""
+      );
+      const pathname = typeof window === "undefined" ? undefined : window.location?.pathname;
+      const owned = createCoachingCycle(() => {
+        const live = latest.current;
+        return currentCycle.current === owned && epoch.current === cycleEpoch &&
+          live.isActive && live.ownerId === snapshot.ownerId &&
+          live.triggerFeedback === snapshot.triggerFeedback &&
+          live.location === snapshot.location && live.contextKey === snapshot.contextKey &&
+          (typeof window === "undefined" || window.location?.pathname === pathname) &&
+          (live.captureIsCurrent?.() ?? true);
+      });
+      currentCycle.current = owned;
       const cycle = async () => {
         // Force reset state first to ensure animation plays
+        if (!owned.isCurrent()) return;
         setFeedbackState("ready");
-        await new Promise(r => setTimeout(r, 100));
+        if (!await owned.wait(100) || !owned.isCurrent()) return;
 
         // 1. Analyzing Phase
+        if (!owned.isCurrent()) return;
         setFeedbackState("analyzing");
-        await new Promise(r => setTimeout(r, 1500));
+        if (!await owned.wait(1500) || !owned.isCurrent()) return;
 
         // 2. Generate feedback — prefer phase-aware if we have rep frames
         let selectedFeedback: FeedbackItem[] = [];
@@ -160,46 +212,41 @@ export default function LiveCoachingOverlay({
           ];
         }
 
+        if (!owned.isCurrent()) return;
         setCurrentFeedback(selectedFeedback);
+        if (!owned.isCurrent()) return;
         setFeedbackState("feedback");
         
         // Audio Feedback — use the short speech versions for concise audio
-        if (audioEnabled && selectedFeedback.length > 0) {
+        const audio = latest.current;
+        if (owned.isCurrent() && audio.audioEnabled && audio.volume > 0 && selectedFeedback.length > 0) {
           // Build a concise spoken message: "Rep 2. [phase prefix + cue]. [phase prefix + cue]."
           const spokenParts = selectedFeedback
             .slice(0, 2) // Max 2 items spoken to keep it brief
             .map(f => f.speech || f.message);
           const message = `Rep ${currentRep}. ${spokenParts.join('. ')}.`;
-          
-          const utterance = new SpeechSynthesisUtterance(message);
-          utterance.rate = 0.95;
-          utterance.pitch = 1.0;
-          utterance.volume = volume;
-
-          const voices = window.speechSynthesis.getVoices();
-          const preferredVoice = voices.find(voice => voice.name === selectedVoice) || 
-                                 voices.find(voice => voice.lang.startsWith('en'));
-          
-          if (preferredVoice) {
-            utterance.voice = preferredVoice;
-          }
-
-          window.speechSynthesis.speak(utterance);
+          if (!owned.isCurrent()) return;
+          owned.speak(message, { selectedVoice: audio.selectedVoice, volume: audio.volume });
         }
         
         // Show feedback for 4s
-        await new Promise(r => setTimeout(r, 4000)); 
+        if (!await owned.wait(4000) || !owned.isCurrent()) return;
 
         // 3. Reset to ready state
+        if (!owned.isCurrent()) return;
         setFeedbackState("ready");
         
-        if (currentRep >= totalReps) {
-          onComplete();
+        if (currentRep >= totalReps && owned.isCurrent()) {
+          latest.current.onComplete();
         }
       };
-      cycle();
+      void cycle();
+      return () => {
+        owned.cancel();
+        if (currentCycle.current === owned) currentCycle.current = null;
+      };
     }
-  }, [triggerFeedback, isActive]); // Only trigger on explicit signal from parent
+  }, [triggerFeedback, isActive, ownerId]); // Never restart for metrics/repFrames object renders.
 
   if (!isActive) return null;
 

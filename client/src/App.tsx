@@ -41,7 +41,9 @@ export function Router() {
       <Route path={"/categories"} component={Categories} />
       <Route path={"/subcategories/:categoryId"} component={Subcategories} />
       <Route path={"/motions/:categoryId/:subcategoryId"} component={Motions} />
-      <Route path={"/analysis/:categoryId/:subcategoryId/:motionId"} component={Analysis} />
+      <Route path={"/analysis/:categoryId/:subcategoryId/:motionId"}>
+        {params => <Analysis key={`${params.categoryId}/${params.subcategoryId}/${params.motionId}`} />}
+      </Route>
       <Route path={"/replay/:categoryId/:subcategoryId/:motionId"} component={ReferenceReplay} />
       <Route path={"/pricing"} component={Pricing} />
       <Route path={"/history"} component={SessionHistory} />

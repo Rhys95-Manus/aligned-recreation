@@ -15,7 +15,10 @@ import VoiceCommandOverlay from "@/components/VoiceCommandOverlay";
 import { useAudio } from "@/contexts/AudioContext";
 import MotionReferencePanel from "@/components/MotionReferencePanel";
 import TrackingFailure from "@/components/TrackingFailure";
-import { createCaptureFinalizer, createRecorderUrlOwner, hasValidPoseFrames } from "@/lib/captureSafety";
+import { createRecorderUrlOwner, hasValidPoseFrames } from "@/lib/captureSafety";
+import { createCameraAcquisition } from "@/lib/cameraAcquisition";
+import { createCaptureSession, MAX_CAPTURE_DURATION_MS, MAX_CAPTURE_REPS } from "@/lib/captureSession";
+import { createCaptureTelemetry } from "@/lib/captureTelemetry";
 
 // Detailed analysis data structure
 interface DetailedAnalysisData {
@@ -107,12 +110,20 @@ export default function Analysis() {
   
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [cameraActive, setCameraActive] = useState(false);
-  const [stream, setStream] = useState<MediaStream | null>(null);
-  const poseRef = useRef<Pose | null>(null);
-  const [poseInitialized, setPoseInitialized] = useState(false);
-  const processingRef = useRef(false);
-  
+  const [cameraStatus, setCameraStatus] = useState<{ phase: 'idle' | 'starting' | 'tracking' | 'ready' | 'failed' | 'stopped'; error: string | null }>({ phase: 'idle', error: null });
+  const cameraActive = cameraStatus.phase === 'tracking' || cameraStatus.phase === 'ready';
+  const poseInitialized = cameraStatus.phase === 'ready';
+  const [cameraAttempt, setCameraAttempt] = useState(0);
+  const mountedRef = useRef(false);
+  const resultsHandlerRef = useRef<(results: Results) => void>(() => {});
+  const finalizeCaptureRef = useRef<(captureId?: number) => void>(() => {});
+  const telemetryRef = useRef(createCaptureTelemetry());
+  const telemetryPublishRef = useRef(0);
+  const [telemetry, setTelemetry] = useState(() => telemetryRef.current.snapshot());
+  const cameraOwnerRef = useRef<ReturnType<typeof createCameraAcquisition> | null>(null);
+  const [remainingMs, setRemainingMs] = useState(MAX_CAPTURE_DURATION_MS);
+  const [limitReached, setLimitReached] = useState(false);
+
   // Detection state
   const [landmarksDetected, setLandmarksDetected] = useState(0);
   const [bodyScale, setBodyScale] = useState(0.00);
@@ -166,54 +177,26 @@ export default function Analysis() {
   const peakShoulderRotation = useRef(0);
   const peakHipShoulderSeparation = useRef(0);
   
-  // Session state
-  const [sessionState, setSessionState] = useState<'idle' | 'ready' | 'countdown' | 'capturing' | 'complete'>('idle');
-  const isCapturingRef = useRef(false); // Ref to avoid closure issues in onResults
-  const [countdown, setCountdown] = useState(5); // Countdown from 5 to 0
-  
-  // Rep counter for workout mode
-  const [selectedReps, setSelectedReps] = useState(1); // Number of reps user wants to do
-  const selectedRepsRef = useRef(1); // Ref to keep track of selected reps inside closure
+  // The controller is the synchronous source of truth; React only displays its snapshots.
+  const captureSessionRef = useRef<ReturnType<typeof createCaptureSession> | null>(null);
+  if (!captureSessionRef.current) captureSessionRef.current = createCaptureSession();
+  const captureSession = captureSessionRef.current;
+  const [captureSnapshot, setCaptureSnapshot] = useState(() => captureSession.getSnapshot());
+  const syncCapture = () => setCaptureSnapshot(captureSession.getSnapshot());
+  const sessionState = captureSnapshot.phase;
+  const selectedReps = captureSnapshot.selectedReps;
+  const currentCaptureRep = captureSnapshot.currentRep;
+  const completedReps = captureSnapshot.completedReps;
+  const [countdown, setCountdown] = useState(5);
   const [customReps, setCustomReps] = useState('');
-  const [currentCaptureRep, setCurrentCaptureRep] = useState(1); // Current rep being captured (live)
-  const [completedReps, setCompletedReps] = useState<number[]>([]); // Array of completed rep numbers
-  const [feedbackTrigger, setFeedbackTrigger] = useState(false); // Trigger for live coaching
-  const [liveCoachingEnabled, setLiveCoachingEnabled] = useState(false); // Toggle for live coaching feature
-  const [lastCompletedRepFrames, setLastCompletedRepFrames] = useState<FrameMetrics[]>([]); // Frames from the last completed rep for phase-aware coaching
+  const [feedbackTrigger, setFeedbackTrigger] = useState(false);
+  const [liveCoachingEnabled, setLiveCoachingEnabled] = useState(false);
+  const [lastCompletedRepFrames, setLastCompletedRepFrames] = useState<FrameMetrics[]>([]);
 
-  // Watch for completion of all reps AND trigger feedback
-  useEffect(() => {
-    // If a    // Watch for completion of all reps AND trigger feedback
-    if (completedReps.length > 0) {
-      console.log(`🎯 Rep completed. Triggering feedback...`);
-      
-      // Extract per-frame metrics from the just-completed rep for phase-aware coaching
-      const boundaries = capturedRepBoundaries.current;
-      if (boundaries.length > 0) {
-        const lastBoundary = boundaries[boundaries.length - 1];
-        const repFrameSlice = recordedFramesRef.current.slice(lastBoundary.start, lastBoundary.end + 1);
-        const repMetrics: FrameMetrics[] = repFrameSlice.map(f => f.metrics);
-        setLastCompletedRepFrames(repMetrics);
-        console.log(`📊 Extracted ${repMetrics.length} frames for phase-aware coaching (rep boundary: ${lastBoundary.start}-${lastBoundary.end})`);
-      }
-      
-      setFeedbackTrigger(prev => !prev);
-    }
-
-    if (completedReps.length > 0 && completedReps.length >= selectedRepsRef.current) {
-      console.log(`🎯 useEffect detected all ${selectedRepsRef.current} reps complete. Triggering stopAndScore...`);
-      // Small timeout to ensure state is settled
-      const captureId = captureFinalizerRef.current.currentId();
-      const timer = setTimeout(() => {
-        stopAndScore(captureId);
-      }, 500); // Reduced delay for instant transition
-      return () => clearTimeout(timer);
-    }
-  }, [completedReps]);
   // Visual feedback removed as per user request
   const captureMotionState = useRef<'neutral' | 'execution' | 'follow_through'>('neutral');
   const captureRepStartFrame = useRef<number>(0);
-  const capturedRepBoundaries = useRef<Array<{start: number, end: number}>>([]);
+  const capturedRepBoundaries = { get current() { return captureSession.getSnapshot().boundaries; } };
   const captureBaselineMetrics = useRef<any>(null);
   const neutralHoldCounter = useRef<number>(0);
   const peakDeviationDuringRep = useRef<number>(0); // Track max deviation to require real movement
@@ -255,114 +238,80 @@ export default function Analysis() {
   const [totalPoints, setTotalPoints] = useState(0);
   const [showDetailedAnalysis, setShowDetailedAnalysis] = useState(false);
   
-  // Video recording
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const recordedChunksRef = useRef<Blob[]>([]);
+  // Recorder object URLs outlive the camera owner only while Replay consumes them.
   const [recordedVideoUrl, setRecordedVideoUrl] = useState<string | null>(null);
   const recorderUrlOwnerRef = useRef(createRecorderUrlOwner());
-  const captureFinalizerRef = useRef(createCaptureFinalizer());
   const [trackingFailed, setTrackingFailed] = useState(false);
 
   useEffect(() => {
-    const owner = recorderUrlOwnerRef.current;
-    owner.activate();
+    mountedRef.current = true;
+    recorderUrlOwnerRef.current.activate();
+    const saved = Number(localStorage.getItem('totalPoints') || '0');
+    if (Number.isFinite(saved)) setTotalPoints(saved);
     return () => {
-      owner.dispose();
-      const recorder = mediaRecorderRef.current;
-      if (recorder) {
-        recorder.onstop = null;
-        recorder.ondataavailable = null;
-        if (recorder.state !== 'inactive') recorder.stop();
-      }
+      mountedRef.current = false;
+      captureSession.reset();
+      cameraOwnerRef.current?.stop();
+      cameraOwnerRef.current = null;
+      recorderUrlOwnerRef.current.dispose();
     };
   }, []);
-  
-  // Voice feedback
-  // const { audioEnabled, selectedVoice } = useAudio(); // Moved to top level for volume access
-  
-  useEffect(() => {
-    // Load total points from localStorage (original working approach)
-    const saved = localStorage.getItem('totalPoints');
-    if (saved) {
-      setTotalPoints(parseInt(saved, 10));
-    }
-    
-    return () => {
-      // Cleanup camera on unmount
-      if (stream) {
-        stream.getTracks().forEach(track => track.stop());
-      }
-      if (poseRef.current) {
-        poseRef.current.close();
-      }
-    };
-  }, [stream]);
-  
-  // Auto-stop navigation effect
-  useEffect(() => {
-    if (sessionState === 'complete') {
-      console.log('🏁 Session complete detected via useEffect - triggering stopAndScore');
-      stopAndScore();
-    }
-  }, [sessionState]);
 
-  // Countdown timer effect
+  // Replay replaces the video element. Restart deliberately after it has mounted again.
   useEffect(() => {
-    if (sessionState === 'countdown' && countdown > 0) {
-      const timer = setTimeout(() => {
-        const newCount = countdown - 1;
-        setCountdown(newCount);
-        
-          // Speak the countdown number
-          if (newCount > 0) {
-            speak(newCount.toString());
-          } else {
-            // Countdown finished, start capturing
-            speak("Perform your motion now!");
-            isCapturingRef.current = true;
-            recordedFramesRef.current = []; // Clear previous recording
-            captureStartTimeRef.current = Date.now(); // Record start time
-            setSessionState('capturing');
-            
-            // Start video recording
-            if (stream) {
-              try {
-                const captureId = captureFinalizerRef.current.currentId();
-                recordedChunksRef.current = [];
-                const chunks: Blob[] = [];
-                const mediaRecorder = new MediaRecorder(stream, { mimeType: 'video/webm' });
-                
-                mediaRecorder.ondataavailable = (event) => {
-                  if (event.data.size > 0) {
-                    chunks.push(event.data);
-                  }
-                };
-                
-                mediaRecorder.onstop = () => {
-                  if (captureId !== captureFinalizerRef.current.currentId() || !hasValidPoseFrames(recordedFramesRef.current)) return;
-                  const blob = new Blob(chunks, { type: 'video/webm' });
-                  const url = recorderUrlOwnerRef.current.replace(blob);
-                  if (url) setRecordedVideoUrl(url);
-                  console.log('🎥 Video recording saved:', url);
-                };
-                
-                mediaRecorder.start();
-                mediaRecorderRef.current = mediaRecorder;
-                console.log('🎥 MediaRecorder started');
-              } catch (e) {
-                console.error('❌ Failed to start MediaRecorder:', e);
-              }
-            }
-            
-            console.log('▶️ Countdown complete - starting capture');
-            console.log('🎥 Frame recording started');
+    if (cameraAttempt === 0 || showDetailedAnalysis) return;
+    const owner = createCameraAcquisition({
+      getUserMedia: () => navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false }),
+      getVideo: () => videoRef.current,
+      createPose: () => new Pose({ locateFile: file => `https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/${file}` }),
+      configurePose: pose => pose.setOptions?.({ modelComplexity: 1, smoothLandmarks: true, enableSegmentation: false, smoothSegmentation: false, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 }),
+      onState: state => {
+        if (!mountedRef.current || cameraOwnerRef.current !== owner) return;
+        setCameraStatus(state);
+        if (state.phase === 'ready') {
+          captureSession.setReady();
+          syncCapture();
+        } else if (state.phase === 'failed') {
+          const current = captureSession.getSnapshot();
+          if (current.phase === 'capturing' || current.phase === 'countdown') {
+            captureSession.finish(current.captureId);
+            syncCapture();
+            setDetailedAnalysis(null);
+            setShowDetailedAnalysis(false);
+            setTrackingFailed(true);
           }
-      }, 1000);
-      
-      return () => clearTimeout(timer);
+        }
+      },
+      onResult: (results, latencyMs) => {
+        if (!mountedRef.current || cameraOwnerRef.current !== owner) return;
+        if (import.meta.env.DEV) telemetryRef.current.recordResult(latencyMs, hasValidPoseFrames([{ landmarks: results.poseLandmarks }]));
+        resultsHandlerRef.current(results);
+      },
+      onFrame: now => {
+        if (!import.meta.env.DEV || !mountedRef.current || cameraOwnerRef.current !== owner) return;
+        telemetryRef.current.recordFrame(now);
+        if (now - telemetryPublishRef.current >= 1000) {
+          telemetryPublishRef.current = now;
+          setTelemetry(telemetryRef.current.snapshot(now));
+        }
+      },
+    });
+    cameraOwnerRef.current = owner;
+    if (import.meta.env.DEV) {
+      telemetryRef.current.reset();
+      telemetryPublishRef.current = 0;
+      setTelemetry(telemetryRef.current.snapshot());
     }
-  }, [sessionState, countdown]);
-  
+    void owner.start();
+    return () => {
+      // Replay may mount before MediaRecorder dispatches its final data/onstop.
+      // Retain this stopped owner only for that flush; reset/unmount discards it.
+      const keepFinalRecording = mountedRef.current && captureSession.getSnapshot().phase === 'complete' && hasValidPoseFrames(recordedFramesRef.current);
+      owner.stop({ finishRecording: keepFinalRecording });
+      if (!keepFinalRecording && cameraOwnerRef.current === owner) cameraOwnerRef.current = null;
+    };
+  }, [cameraAttempt, showDetailedAnalysis]);
+
   // Helper function to calculate angle between three points (in degrees)
   const calculateAngle = (a: any, b: any, c: any): number => {
     if (!a || !b || !c) return 0;
@@ -400,7 +349,12 @@ export default function Analysis() {
   };
   
   const onResults = (results: Results) => {
-    console.log('onResults called', results.poseLandmarks ? `${results.poseLandmarks.length} landmarks` : 'no landmarks');
+    const currentCapture = captureSession.getSnapshot();
+    if (currentCapture.phase === 'capturing' && captureSession.shouldStop(Date.now())) {
+      setLimitReached(captureSession.remainingMs(Date.now()) === 0);
+      finalizeCaptureRef.current(currentCapture.captureId);
+      return;
+    }
     
     if (!canvasRef.current || !videoRef.current) return;
     
@@ -411,7 +365,7 @@ export default function Analysis() {
     // Clear canvas
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     
-    if (results.poseLandmarks) {
+    if (hasValidPoseFrames([{ landmarks: results.poseLandmarks }]) && results.poseLandmarks) {
       const landmarks = results.poseLandmarks;
       
       // Count landmarks with visibility > 0.3 - EXCLUDE face landmarks (0-10)
@@ -708,8 +662,8 @@ export default function Analysis() {
       }
       
       // Track peak values during capture session (use ref to avoid closure issues)
-      if (isCapturingRef.current) {
-        console.log('📈 Tracking peaks - isCapturing:', isCapturingRef.current);
+      if (captureSession.getSnapshot().phase === 'capturing') {
+
         if (hipRotationCalc > peakHipRotation.current) peakHipRotation.current = hipRotationCalc;
         if (rightElbowCalc > peakRightElbowAngle.current) peakRightElbowAngle.current = rightElbowCalc;
         if (leftElbowCalc > peakLeftElbowAngle.current) peakLeftElbowAngle.current = leftElbowCalc;
@@ -723,13 +677,9 @@ export default function Analysis() {
         if (Math.abs(shoulderRotationCalc) > Math.abs(peakShoulderRotation.current)) peakShoulderRotation.current = shoulderRotationCalc;
         if (Math.abs(hipShoulderSeparationCalc) > Math.abs(peakHipShoulderSeparation.current)) peakHipShoulderSeparation.current = hipShoulderSeparationCalc;
         
-        // HARD KILL SWITCH: Stop recording immediately if we've reached the target reps
-        // This prevents "walking over to camera" from being recorded
-        if (completedReps.length >= selectedRepsRef.current) {
-          console.log('🛑 Hard kill switch triggered: Target reps reached. Stopping frame recording.');
-          isCapturingRef.current = false;
-          setSessionState('complete');
-          return; // EXIT IMMEDIATELY
+        if (captureSession.shouldStop(Date.now())) {
+          finalizeCaptureRef.current(captureSession.getSnapshot().captureId);
+          return;
         }
 
         // Record this frame for replay
@@ -897,7 +847,7 @@ export default function Analysis() {
               const actualStartFrame = Math.max(lastRepEndFrame + 1, currentFrameCount - preRollFrames);
               
               captureRepStartFrame.current = actualStartFrame;
-              console.log(`\u{1F7E2} Rep ${currentCaptureRep} started at frame ${actualStartFrame} (with pre-roll)`);
+              console.log(`\u{1F7E2} Rep ${captureSession.getSnapshot().currentRep} started at frame ${actualStartFrame} (with pre-roll)`);
             }
             
             // ===== REP END DETECTION =====
@@ -921,46 +871,20 @@ export default function Analysis() {
                 repDurationFrames > 36 && // RESTORED: Min duration 1.2s
                 captureRepStartFrame.current > lastRepEndFrame) { 
               
-              const actualEndFrame = currentFrameCount;
-              
-              console.log(`✅ Rep ${currentCaptureRep} completed at frame ${actualEndFrame}`);
-              
-              // Save boundary for this rep
-              capturedRepBoundaries.current.push({
-                start: captureRepStartFrame.current,
-                end: actualEndFrame
-              });
-              
-              setCompletedReps(prev => [...prev, currentCaptureRep]);
-              
-              // Check if this was the final rep
-              // Use ref here to ensure we have the latest value inside the closure
-              // IMPORTANT: We check completedReps.length + 1 because the state update hasn't happened yet
-              const totalCompleted = completedReps.length + 1;
-              
-              // Trigger live coaching feedback for the completed rep
-              // We can't call setFeedbackTrigger directly here because it's inside a closure that might not have the latest state setter
-              // However, since we are updating completedReps, we can use a useEffect to watch completedReps and trigger feedback there
-              
-              if (totalCompleted >= selectedRepsRef.current) {
-                console.log(`🏁 All ${selectedRepsRef.current} reps completed! Auto-stopping...`);
-                
-                // FORCE STOP IMMEDIATELY
-                // We set the state to 'complete' directly here to bypass any React delays
-                // This prevents any further frames from being processed or the user needing to walk to camera
-                isCapturingRef.current = false; // Kill the capture loop instantly
-                setSessionState('complete'); // Force UI update
-                
-                // We DON'T call stopAndScore here anymore.
-                // We rely on the useEffect below to trigger it when 'completedReps' updates.
-                // This avoids race conditions where the state update hasn't propagated.
-              } else {
-                // More reps to go
-                setCurrentCaptureRep(prev => prev + 1);
-                console.log(`🔄 Moving to rep ${currentCaptureRep + 1}`);
+              const actualEndFrame = currentFrameCount - 1;
+              const completion = captureSession.completeRep(captureRepStartFrame.current, actualEndFrame, Date.now());
+              if (completion.accepted) {
+                syncCapture();
+                const boundary = completion.boundary!;
+                setLastCompletedRepFrames(recordedFramesRef.current.slice(boundary.start, boundary.end + 1).map(frame => frame.metrics));
+                setFeedbackTrigger(value => !value);
+                if (completion.isFinal) {
+                  finalizeCaptureRef.current(captureSession.getSnapshot().captureId);
+                  return;
+                }
               }
             }
-            
+
             captureMotionState.current = newState;
           }
         }
@@ -1128,89 +1052,32 @@ export default function Analysis() {
     }
   };
   
-  const startVideo = async () => {
-    try {
-      const mediaStream = await navigator.mediaDevices.getUserMedia({
-        video: { width: 640, height: 480 },
-        audio: false
-      });
-      
-      if (videoRef.current && canvasRef.current) {
-        videoRef.current.srcObject = mediaStream;
-        await videoRef.current.play();
-        setStream(mediaStream);
-        setCameraActive(true);
-        
-        // Initialize MediaPipe Pose
-        const pose = new Pose({
-          locateFile: (file) => {
-            return `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`;
-          }
-        });
-        
-        pose.setOptions({
-          modelComplexity: 1,
-          smoothLandmarks: true,
-          enableSegmentation: false,
-          smoothSegmentation: false,
-          minDetectionConfidence: 0.5,
-          minTrackingConfidence: 0.5
-        });
-        
-        pose.onResults(onResults);
-        poseRef.current = pose;
-        processingRef.current = true;
-        
-        console.log('MediaPipe Pose initialized, starting frame processing');
-        
-        // Process video frames
-        const processFrame = async () => {
-          // UPSTREAM KILL SWITCH: Check if we should stop processing
-          // If session is complete, STOP IMMEDIATELY. Do not process another frame.
-          if (sessionState === 'complete') {
-            console.log('🛑 Upstream kill switch: Session complete. Stopping animation loop.');
-            processingRef.current = false;
-            return;
-          }
+  resultsHandlerRef.current = onResults;
 
-          if (videoRef.current && poseRef.current && processingRef.current) {
-            try {
-              await poseRef.current.send({ image: videoRef.current });
-            } catch (error) {
-              console.error('Error processing frame:', error);
-            }
-            requestAnimationFrame(processFrame);
-          } else {
-            console.log('Frame processing stopped', {
-              hasVideo: !!videoRef.current,
-              hasPose: !!poseRef.current,
-              isProcessing: processingRef.current
-            });
-          }
-        };
-        
-        // Start processing frames immediately
-        processFrame();
-        
-        // Wait a short moment for MediaPipe to load, then set to ready
-        setTimeout(() => {
-          setPoseInitialized(true);
-          setSessionState('ready');
-          speak("Video capture is ready. You may now proceed when ready");
-        }, 1500);
-      }
-    } catch (error) {
-      console.error("Error starting camera:", error);
-      alert("Failed to start camera. Please ensure camera permissions are granted.");
+  const startVideo = () => {
+    const phase = captureSession.getSnapshot().phase;
+    if (phase === 'capturing' || phase === 'countdown') return;
+    const owner = cameraOwnerRef.current;
+    if (owner?.isActive()) {
+      void owner.start();
+      return;
     }
-  };
-  
-  const startCapture = () => {
-    captureFinalizerRef.current.begin();
     setTrackingFailed(false);
+    setCameraAttempt(value => value + 1);
+  };
+
+  const startCapture = () => {
+    const owner = cameraOwnerRef.current;
+    if (!owner?.isReady()) return;
+    const captureId = captureSession.beginCountdown();
+    if (captureId === null) return;
+    syncCapture();
+    setTrackingFailed(false);
+    setLimitReached(false);
+    setRemainingMs(MAX_CAPTURE_DURATION_MS);
     recorderUrlOwnerRef.current.clear();
     setRecordedVideoUrl(null);
-    // Reset peak values at start of capture
+    recordedFramesRef.current = [];
     peakHipRotation.current = 0;
     peakRightElbowAngle.current = 0;
     peakLeftElbowAngle.current = 0;
@@ -1221,27 +1088,64 @@ export default function Analysis() {
     peakLeftShoulderAngle.current = 0;
     peakFootPositioning.current = 0;
     peakWeightTransfer.current = 0;
-    
-    // Start countdown instead of immediate capture
+    // Preserve the existing metric extraction and rep-detector thresholds.
+    captureMotionState.current = 'neutral';
+    captureBaselineMetrics.current = null;
+    peakDeviationDuringRep.current = 0;
+    repIsActive.current = false;
+    captureRepStartFrame.current = 0;
+    neutralHoldCounter.current = 0;
+    stillnessCounter.current = 0;
+    dynamicBaseline.current = null;
+    peakElbowDuringRep.current = 0;
+    footballThrowPhase.current = 'ready';
+    setLastCompletedRepFrames([]);
     setCountdown(5);
-    setSessionState('countdown');
-    setCurrentCaptureRep(1); // Reset rep counter
-    setCompletedReps([]); // Clear completed reps
-    captureMotionState.current = 'neutral'; // Reset motion state
-    captureBaselineMetrics.current = null; // Clear baseline
-    peakDeviationDuringRep.current = 0; // Reset peak deviation
-    repIsActive.current = false; // Reset rep tracking
-    captureRepStartFrame.current = 0; // Reset rep start frame
-    capturedRepBoundaries.current = []; // Clear rep boundaries
-    neutralHoldCounter.current = 0; // Reset neutral hold counter
-    stillnessCounter.current = 0; // Reset stillness counter
-    dynamicBaseline.current = null; // Clear dynamic baseline
-    peakElbowDuringRep.current = 0; // Reset peak elbow
-    footballThrowPhase.current = 'ready'; // Reset football phase
-    console.log('⏱️ Starting 5-second countdown');
-    speak("Get ready. Starting in 5 seconds");
+    speak('Get ready. Starting in 5 seconds');
+    let count = 5;
+    const tickCountdown = () => {
+      const current = captureSession.getSnapshot();
+      if (!mountedRef.current || cameraOwnerRef.current !== owner || !owner.isReady() || current.captureId !== captureId || current.phase !== 'countdown') return;
+      count -= 1;
+      setCountdown(count);
+      if (count > 0) {
+        speak(count.toString());
+        owner.schedule(tickCountdown, 1000);
+        return;
+      }
+      if (!captureSession.beginCapture(captureId, Date.now())) return;
+      captureStartTimeRef.current = Date.now();
+      syncCapture();
+      speak('Perform your motion now!');
+      owner.startRecording(blob => {
+        if (!mountedRef.current || captureSession.getSnapshot().captureId !== captureId || !hasValidPoseFrames(recordedFramesRef.current)) return;
+        const url = recorderUrlOwnerRef.current.replace(blob);
+        if (url) setRecordedVideoUrl(url);
+      });
+      const updateRemaining = () => {
+        const active = captureSession.getSnapshot();
+        if (!mountedRef.current || active.captureId !== captureId || active.phase !== 'capturing') return;
+        const remaining = captureSession.remainingMs(Date.now());
+        setRemainingMs(remaining);
+        if (remaining === 0) {
+          setLimitReached(true);
+          finalizeCaptureRef.current(captureId);
+          return;
+        }
+        owner.schedule(updateRemaining, Math.min(1000, remaining));
+      };
+      owner.schedule(() => {
+        const active = captureSession.getSnapshot();
+        if (active.captureId !== captureId || active.phase !== 'capturing') return;
+        setRemainingMs(0);
+        setLimitReached(true);
+        finalizeCaptureRef.current(captureId);
+      }, MAX_CAPTURE_DURATION_MS);
+      updateRemaining();
+    };
+    owner.schedule(tickCountdown, 1000);
   };
-  
+
   // Dynamic drill recommendation using motion-specific recommendation library
   const getDrillForMetric = (metricTitle: string, metricScores?: Array<{ name: string; score: number; value: number; optimalMin: number; optimalMax: number }>): string => {
     const category = params.get('category') || '';
@@ -1257,24 +1161,16 @@ export default function Analysis() {
     return "Practice the motion slowly with focus on form (10 reps)";
   };
 
-  const stopAndScore = async (captureId = captureFinalizerRef.current.currentId()) => {
-    // Claim synchronously before stopping the recorder or changing React state.
-    if (!captureFinalizerRef.current.claim(captureId)) return;
-    console.log('🛑 stopAndScore function called! sessionState:', sessionState);
-    isCapturingRef.current = false; // Stop peak tracking
-    console.log('⏹️ Stopped capture - isCapturingRef set to:', isCapturingRef.current);
-    
-    // Stop video recording
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
-      console.log('🎥 MediaRecorder stopped');
-    }
-    
+  const stopAndScore = async (captureId = captureSession.getSnapshot().captureId) => {
+    if (!captureSession.finish(captureId)) return;
+    syncCapture();
+    // Finish the recording, but stop inference, all acquisition timers and tracks now.
+    cameraOwnerRef.current?.stop({ finishRecording: true });
+
     if (!hasValidPoseFrames(recordedFramesRef.current)) {
       setDetailedAnalysis(null);
       setShowDetailedAnalysis(false);
       setTrackingFailed(true);
-      setSessionState('complete');
       return;
     }
 
@@ -1545,7 +1441,6 @@ export default function Analysis() {
     
     console.log(`🎬 Recorded ${recordedFramesRef.current.length} frames for replay`);
     setDetailedAnalysis(analysis);
-    setSessionState('complete');
     setShowDetailedAnalysis(true);
     
     // Award points
@@ -1559,25 +1454,36 @@ export default function Analysis() {
     // speak("Here is your detailed analysis"); 
   };
   
+  finalizeCaptureRef.current = stopAndScore;
+
   const resetSession = () => {
-    setSessionState(cameraActive && poseInitialized ? 'ready' : 'idle');
+    cameraOwnerRef.current?.stop();
+    captureSession.reset();
+    syncCapture();
     setTrackingFailed(false);
+    setLimitReached(false);
+    setRemainingMs(MAX_CAPTURE_DURATION_MS);
     setShowDetailedAnalysis(false);
     setDetailedAnalysis(null);
+    recorderUrlOwnerRef.current.clear();
+    setRecordedVideoUrl(null);
     setLandmarksDetected(0);
-    setDistance("No pose detected");
+    setDistance('No pose detected');
+    // React mounts the replacement video before the acquisition effect runs.
+    setCameraAttempt(value => value + 1);
   };
-  
+
   const getButtonText = () => {
-    if (!cameraActive) return "Start Video";
-    if (cameraActive && !poseInitialized) return "Initializing MediaPipe...";
-    if (sessionState === 'ready') return "Start Capture";
+    if (cameraStatus.phase === 'failed') return 'Try Again';
+    if (cameraStatus.phase === 'starting') return 'Starting camera…';
+    if (cameraStatus.phase === 'tracking') return 'Looking for your full body…';
+    if (sessionState === 'complete') return 'Try Again';
     if (sessionState === 'countdown') return `Starting in ${countdown}...`;
-    if (sessionState === 'capturing') return "Stop and Score";
-    if (sessionState === 'complete') return "Try Again";
-    return "Start Video";
+    if (sessionState === 'capturing') return 'Stop and Score';
+    if (sessionState === 'ready' && poseInitialized) return 'Start Capture';
+    return 'Start Video';
   };
-  
+
   const getButtonClass = () => {
     if (sessionState === 'capturing') {
       return "w-full mt-4 py-6 text-lg bg-red-600 hover:bg-red-700 text-white rounded-lg font-bold";
@@ -1592,17 +1498,13 @@ export default function Analysis() {
   };
   
   const handleButtonClick = () => {
-    if (!cameraActive) {
-      startVideo();
-    } else if (sessionState === 'ready') {
-      startCapture();
-    } else if (sessionState === 'capturing') {
-      stopAndScore();
-    } else if (sessionState === 'complete') {
-      resetSession();
-    }
+    const phase = captureSession.getSnapshot().phase;
+    if (cameraStatus.phase === 'failed' || phase === 'complete') resetSession();
+    else if (phase === 'capturing') void stopAndScore();
+    else if (phase === 'ready' && cameraOwnerRef.current?.isReady()) startCapture();
+    else startVideo();
   };
-  
+
   if (showDetailedAnalysis && detailedAnalysis) {
     // Get professional reference for replay
     const category = params.get('category') || '';
@@ -1616,7 +1518,7 @@ export default function Analysis() {
           recordedFrames={detailedAnalysis.recordedFrames || []}
           professionalReference={professionalRef}
           motionName={motionName}
-          onBack={() => setShowDetailedAnalysis(false)}
+          onBack={resetSession}
           detailedAnalysis={detailedAnalysis}
           selectedReps={selectedReps}
           videoUrl={recordedVideoUrl}
@@ -1647,6 +1549,11 @@ export default function Analysis() {
           <MotionReferencePanel motionName={motionName} />
 
           {trackingFailed && <div className="mb-4"><TrackingFailure onRetry={resetSession} /></div>}
+          {cameraStatus.phase === 'failed' && <div role="alert" className="mb-4 rounded-lg border border-red-500/40 bg-red-950/30 p-4">
+            <p>{cameraStatus.error || 'Camera tracking could not start. Please try again.'}</p>
+            <Button className="mt-3" onClick={resetSession}>Try Again</Button>
+          </div>}
+          {limitReached && <p role="status" className="mb-4 text-amber-300">The 2-minute capture limit was reached. Your capture has stopped.</p>}
 
           {/* Video Feed and Detection Status */}
           <div className="flex flex-col lg:flex-row gap-4 mb-4">
@@ -1725,10 +1632,13 @@ export default function Analysis() {
                 )}
 
                 {/* Live Coaching Overlay */}
-                {liveCoachingEnabled && (
+                {liveCoachingEnabled && sessionState === 'capturing' && (
                   <LiveCoachingOverlay 
+                    key={captureSnapshot.captureId}
                     isActive={sessionState === 'capturing'}
-                    currentRep={currentCaptureRep - 1} // Show feedback for the COMPLETED rep
+                    ownerId={captureSnapshot.captureId}
+                    isCurrent={() => { const current = captureSession.getSnapshot(); return current.phase === 'capturing' && current.captureId === captureSnapshot.captureId; }}
+                    currentRep={completedReps.length} // The just-completed rep, from canonical state
                     totalReps={selectedReps}
                     audioEnabled={audioEnabled}
                     selectedVoice={selectedVoice}
@@ -1772,8 +1682,8 @@ export default function Analysis() {
                       <button
                         key={rep}
                         onClick={() => {
-                          setSelectedReps(rep);
-                          selectedRepsRef.current = rep;
+                          captureSession.selectReps(rep);
+                          syncCapture();
                           setCustomReps('');
                         }}
                         className={`px-4 py-2 rounded-lg font-semibold transition-all ${
@@ -1789,16 +1699,15 @@ export default function Analysis() {
                       <input
                         type="number"
                         min="1"
-                        max="50"
+                        max={MAX_CAPTURE_REPS}
                         placeholder="Custom"
                         value={customReps}
                         onChange={(e) => {
                           const val = e.target.value;
                           setCustomReps(val);
-                          if (val && parseInt(val) > 0) {
-                            const num = parseInt(val);
-                            setSelectedReps(num);
-                            selectedRepsRef.current = num;
+                          if (val) {
+                            captureSession.selectReps(Number(val));
+                            syncCapture();
                           }
                         }}
                         className="w-20 px-3 py-2 rounded-lg bg-slate-700 text-white text-center border border-slate-600 focus:border-blue-500 focus:outline-none"
@@ -1812,6 +1721,14 @@ export default function Analysis() {
                 </div>
               )}
 
+              <p className="mt-3 text-center text-sm text-gray-400">Up to {MAX_CAPTURE_REPS} reps and 2 minutes per capture.</p>
+              {sessionState === 'capturing' && <p role="timer" aria-label="Capture time remaining" className="mt-2 text-center font-mono text-cyan-300">Time remaining: {Math.ceil(remainingMs / 1000)}s</p>}
+              {import.meta.env.DEV && <aside data-capture-telemetry className="mt-3 rounded border border-cyan-800 p-3 text-xs font-mono text-cyan-300" aria-label="Development capture telemetry">
+                <p>Development capture telemetry</p>
+                <p>Pose FPS: {telemetry.poseFps.toFixed(1)} · Render FPS (RAF cadence): {telemetry.renderFps.toFixed(1)}</p>
+                <p>Inference latency: {telemetry.inferenceLatencyMs === null ? '—' : `${telemetry.inferenceLatencyMs.toFixed(1)} ms`} · Mean: {telemetry.meanInferenceLatencyMs === null ? '—' : `${telemetry.meanInferenceLatencyMs.toFixed(1)} ms`}</p>
+              </aside>}
+
               {/* Scoring Disclaimer */}
               <p className="text-xs text-gray-500 text-center mt-2 italic">
                 For accurate scoring, ensure your full body is visible and you perform the complete motion.
@@ -1822,7 +1739,7 @@ export default function Analysis() {
                 data-analysis-button
                 onClick={handleButtonClick}
                 className={getButtonClass()}
-                disabled={(cameraActive && !poseInitialized) || sessionState === 'countdown'}
+                disabled={cameraStatus.phase === 'starting' || cameraStatus.phase === 'tracking' || sessionState === 'countdown'}
               >
                 {getButtonText()}
               </Button>
