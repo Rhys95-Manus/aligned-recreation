@@ -3,6 +3,7 @@ import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, protectedProcedure, router } from "./_core/trpc";
 import { z } from "zod";
+import { TRPCError } from "@trpc/server";
 import {
   createSession,
   getUserSessions,
@@ -14,7 +15,7 @@ import {
   addPoints,
   getStreakData,
 } from "./db";
-import { storagePut } from "./storage";
+import { storageDelete, storagePut } from "./storage";
 import { nanoid } from "nanoid";
 
 export const appRouter = router({
@@ -87,12 +88,45 @@ export const appRouter = router({
         })
       )
       .mutation(async ({ ctx, input }) => {
+        const session = await getSessionById(input.sessionId, ctx.user.id);
+        if (!session || session.userId !== ctx.user.id) {
+          // Do not disclose whether a session exists for another account.
+          throw new TRPCError({ code: "NOT_FOUND", message: "Session not found" });
+        }
+
         const ext = input.mimeType.includes("webm") ? "webm" : "mp4";
         const fileKey = `sessions/${ctx.user.id}/${input.sessionId}-${nanoid(8)}.${ext}`;
         const buffer = Buffer.from(input.videoBase64, "base64");
-        const { url } = await storagePut(fileKey, buffer, input.mimeType);
-        await updateSessionVideo(input.sessionId, url, fileKey);
-        return { url, key: fileKey };
+        const { url, key } = await storagePut(fileKey, buffer, input.mimeType);
+
+        try {
+          const associated = await updateSessionVideo(input.sessionId, ctx.user.id, url, key);
+          if (!associated) {
+            // Ownership or existence may have changed while the upload was running.
+            throw new TRPCError({ code: "NOT_FOUND", message: "Session not found" });
+          }
+        } catch (associationError) {
+          try {
+            // Only clean up this request's newly uploaded object, never the prior video.
+            await storageDelete(key);
+          } catch (cleanupError) {
+            console.error("[VideoUpload] Failed to clean up unassociated video", {
+              userId: ctx.user.id,
+              sessionId: input.sessionId,
+              key,
+              associationError,
+              cleanupError,
+            });
+            throw new TRPCError({
+              code: "INTERNAL_SERVER_ERROR",
+              message: "Video association failed and storage cleanup failed; operator cleanup is required",
+              cause: cleanupError,
+            });
+          }
+          throw associationError;
+        }
+
+        return { url, key };
       }),
   }),
 

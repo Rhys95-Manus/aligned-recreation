@@ -1,11 +1,9 @@
 import Header from "@/components/Header";
 import { Button } from "@/components/ui/button";
-import { useState } from "react";
 import { useLocation, useParams } from "wouter";
 import { categoriesData } from "@/lib/motionsData";
 
 export default function Subcategories() {
-  const [audioOn, setAudioOn] = useState(true);
   const [, setLocation] = useLocation();
   const params = useParams();
   const categoryId = params.categoryId || "";
@@ -37,7 +35,6 @@ export default function Subcategories() {
       <footer className="text-center py-6 text-slate-400 border-t border-slate-800/50">
         <p className="text-base mb-2">Total Points: 0</p>
       </footer>
-      <div className="fixed bottom-6 right-6 bg-white text-black px-4 py-2 rounded-full text-sm font-medium flex items-center gap-2 shadow-lg"><span>✎</span> Tweak</div>
     </div>
   );
 }

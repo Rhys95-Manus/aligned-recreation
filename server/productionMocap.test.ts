@@ -13,8 +13,17 @@ import {
 } from '../client/src/components/Hologram3D';
 import { mocapClips } from '../client/src/data/mocapClips';
 
-// Baseline userGitHubf60243ed: captured before the production mocap adapter work.
-const HOLOGRAM3D_SHA256 = 'ec32da629e99dd7fdb8cab852d84b356b2f643700d3a0509680c89ee0dd00d6c';
+// Successful behavior blocks verified byte-for-byte against user_github/main
+// 6e68f5d before adding authorized terminal-failure callbacks/Retry UI (F16).
+// Hash those blocks rather than forbidding the requested error-handling changes.
+const HOLOGRAM_BEHAVIOR_BLOCKS = [
+  ['const FOOTBALL_MODEL_URL', 'interface Hologram3DProps', '4ce903f45c353a6362df4b6b22e433882440b487601eb2b38ae56226588e2bb3'],
+  ['    // Track whether this model keeps its original materials', '    // Renderer', '5e25c5ff2e04cffda2236cffdfa0886b1da884b85eb25277b7c205da201bb0e0'],
+  ['    renderer.setSize(width, height);', '    // Load Model', 'e08d7059c8bd7e4ab04c932acc5e168d952aa082ffc0dc293298d627bf3e8080'],
+  ['        const model = gltf.scene;', '        scene.add(model);', 'b260d6ff5a82ff8098153ce41fa1b8e395d9ccccb9ac0f9a4b145aa05a6ec22c'],
+  ['  // Sync built-in animation', '  return (', 'c5c68625cbb274e4d9d8da001cf90dfaa5b9f3a95b673a3e596f9ffc4cad0b82'],
+  ['// Helper: Map bone names', 'export default Hologram3D;', '131618007eed0b6a5c6deda853dec7023f214fb5c94789b39b6ae156faff3a7f'],
+] as const;
 const FOOTBALL_KICK_ANIMATIONS_SHA256 = 'fab41cd5a16aebf71273269fc5986373cc93e251a2f783b522d2a11d97ad24aa';
 
 const footballModelUrl = getModelUrlForMotion('football_throw');
@@ -117,8 +126,15 @@ describe('production mocap contracts', () => {
     expect(getModelUrlForMotion('basketball_dribble')).toBe(footballModelUrl);
   });
 
-  it('keeps protected Hologram and football animation source hashes unchanged', () => {
-    expect(sha256('client/src/components/Hologram3D.tsx')).toBe(HOLOGRAM3D_SHA256);
+  it('keeps protected successful hologram behavior and football animation source unchanged', () => {
+    const source = readFileSync(new URL('../client/src/components/Hologram3D.tsx', import.meta.url), 'utf8');
+    for (const [start, end, expectedHash] of HOLOGRAM_BEHAVIOR_BLOCKS) {
+      const startIndex = source.indexOf(start);
+      const endIndex = source.indexOf(end, startIndex);
+      expect(startIndex).toBeGreaterThanOrEqual(0);
+      expect(endIndex).toBeGreaterThan(startIndex);
+      expect(createHash('sha256').update(source.slice(startIndex, endIndex)).digest('hex')).toBe(expectedHash);
+    }
     expect(sha256('client/src/data/footballKickAnimations.ts')).toBe(FOOTBALL_KICK_ANIMATIONS_SHA256);
   });
 

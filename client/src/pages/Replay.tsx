@@ -10,6 +10,8 @@ import { detectMotionType } from "../components/Hologram3D";
 import ProductionHologram from "../components/ProductionHologram";
 import { resolveProductionMocap } from "@/lib/productionMocap";
 import { useCloudStorage } from "@/hooks/useCloudStorage";
+import TrackingFailure from "@/components/TrackingFailure";
+import { hasValidPoseFrames } from "@/lib/captureSafety";
 
 interface ReplayProps {
   recordedFrames: Array<{
@@ -48,7 +50,15 @@ interface ReplayProps {
   referenceOnly?: boolean; // Explicit transport-only entry: no athlete data or score.
 }
 
-export default function Replay({ recordedFrames, professionalReference, motionName, onBack, detailedAnalysis, selectedReps = 1, videoUrl, referenceOnly = false }: ReplayProps) {
+export default function Replay(props: ReplayProps) {
+  // Keep invalid athlete sessions outside all playback/scoring/storage/export effects.
+  if (!props.referenceOnly && !hasValidPoseFrames(props.recordedFrames)) {
+    return <div className="min-h-screen bg-[#0a0e1a] text-white p-6"><TrackingFailure onRetry={props.onBack} /></div>;
+  }
+  return <ValidReplay {...props} />;
+}
+
+function ValidReplay({ recordedFrames, professionalReference, motionName, onBack, detailedAnalysis, selectedReps = 1, videoUrl, referenceOnly = false }: ReplayProps) {
   const rawMocap = resolveProductionMocap(motionName, window.location.pathname);
   const cloudStorage = useCloudStorage();
   const userCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -57,6 +67,16 @@ export default function Replay({ recordedFrames, professionalReference, motionNa
   const hologramContainerRef = useRef<HTMLDivElement>(null);
   const [use3DHologram, setUse3DHologram] = useState(true); // Toggle between 2D and 3D rendering
   const [isHologramLoaded, setIsHologramLoaded] = useState(false);
+  const [hologramFailed, setHologramFailed] = useState(false);
+  const [hologramAttempt, setHologramAttempt] = useState(0);
+  const activeHologramAttempt = useRef<number | null>(hologramAttempt);
+  activeHologramAttempt.current = hologramAttempt;
+  useEffect(() => {
+    activeHologramAttempt.current = hologramAttempt;
+    return () => {
+      if (activeHologramAttempt.current === hologramAttempt) activeHologramAttempt.current = null;
+    };
+  }, [hologramAttempt]);
   
   const [isPlaying, setIsPlaying] = useState(false); // Wait for hologram to load
   const [currentFrameIndex, setCurrentFrameIndex] = useState(0);
@@ -628,6 +648,7 @@ export default function Replay({ recordedFrames, professionalReference, motionNa
   };
   
   const handleSaveSession = async () => {
+    if (referenceOnly || !hasValidPoseFrames(recordedFrames)) return;
     try {
       const result = await cloudStorage.saveSession({
         motionName,
@@ -700,6 +721,7 @@ export default function Replay({ recordedFrames, professionalReference, motionNa
   };
 
   const handleExportVideo = async () => {
+    if (referenceOnly || !hasValidPoseFrames(recordedFrames)) return;
     if (!videoRef.current || !exportCanvasRef.current || isExporting) return;
     
     setIsExporting(true);
@@ -1205,8 +1227,8 @@ export default function Replay({ recordedFrames, professionalReference, motionNa
             )}
           </div>
         </div>
-        {referenceOnly && <p className="mb-4 text-cyan-300" role="note">Reference-only Replay — no athlete recording, metrics, or score. These controls inspect the production hologram.</p>}
-        {rawMocap && <p className="mb-4 text-sm text-gray-400">RAW licensed mocap · {rawMocap.id}. No metric correction. Captured right-handed / right-footed sequence. Existing metric comparisons below are reference values, not measurements of this animation.</p>}
+        {referenceOnly && <p className="mb-4 text-cyan-300" role="note">Professional reference motion. Record your movement to see your analysis.</p>}
+        {rawMocap && !referenceOnly && <p className="mb-4 text-sm text-gray-400">Professional reference motion.</p>}
         
         {/* Save Confirmation Modal */}
         {showSaveConfirmation && (
@@ -1249,9 +1271,9 @@ export default function Replay({ recordedFrames, professionalReference, motionNa
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
           {/* User Motion */}
           <div className="bg-[#1a1f2e] rounded-lg p-4">
-            <h2 className="text-xl font-bold mb-2 text-green-400">{referenceOnly ? 'No Athlete Recording' : 'Your Motion'}</h2>
+            <h2 className="text-xl font-bold mb-2 text-green-400">{referenceOnly ? 'Record Your Movement' : 'Your Motion'}</h2>
             <div className="relative bg-black rounded-lg overflow-hidden" style={{ aspectRatio: '4/3' }}>
-              {referenceOnly && <p className="absolute inset-0 flex items-center justify-center text-gray-400">Reference-only inspection</p>}
+              {referenceOnly && <p className="absolute inset-0 flex items-center justify-center text-gray-400">Your recording will appear here.</p>}
               {videoUrl ? (
                 <video
                   ref={videoRef}
@@ -1306,6 +1328,7 @@ export default function Replay({ recordedFrames, professionalReference, motionNa
             </div>
             <div className="relative bg-black rounded-lg overflow-hidden" style={{ aspectRatio: '4/3' }}>
               <ProductionHologram
+                key={hologramAttempt}
                 motionName={motionName}
                 landmarks={proFrame?.landmarks || []}
                 rotationAngle={rotationAngle}
@@ -1317,14 +1340,33 @@ export default function Replay({ recordedFrames, professionalReference, motionNa
                 metrics={proFrame?.metrics}
                 onRotationChange={(angle) => setRotationAngle(angle)}
                 onLoadComplete={() => {
+                  if (activeHologramAttempt.current !== hologramAttempt) return;
+                  setHologramFailed(false);
                   setIsHologramLoaded(true);
                   setIsPlaying(true); // Start playing once loaded
                 }}
+                onLoadError={() => {
+                  if (activeHologramAttempt.current !== hologramAttempt) return;
+                  setIsHologramLoaded(false);
+                  setIsPlaying(false);
+                  setHologramFailed(true);
+                }}
               />
-              {!isHologramLoaded && (
+              {hologramFailed ? (
+                <div role="alert" className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-black/90 p-4 text-center">
+                  <p>Professional reference motion could not be loaded. Please try again.</p>
+                  <Button onClick={() => {
+                    activeHologramAttempt.current = null;
+                    setIsHologramLoaded(false);
+                    setHologramFailed(false);
+                    setIsPlaying(false);
+                    setHologramAttempt(value => value + 1);
+                  }}>Retry</Button>
+                </div>
+              ) : !isHologramLoaded && (
                 <div className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-black/80 backdrop-blur-sm">
                   <div className="w-12 h-12 border-4 border-cyan-500/30 border-t-cyan-400 rounded-full animate-spin mb-4"></div>
-                  <div className="text-cyan-400 font-mono text-sm animate-pulse">SYNCING HOLOGRAM...</div>
+                  <div role="status" className="text-cyan-400 text-sm animate-pulse">Loading reference motion…</div>
                 </div>
               )}
             </div>
@@ -1705,6 +1747,7 @@ export default function Replay({ recordedFrames, professionalReference, motionNa
 
                 <Button 
                   onClick={async () => {
+                    if (referenceOnly || !hasValidPoseFrames(recordedFrames)) return;
                     if (!cloudStorage.isAuthenticated) {
                       alert('Please sign in to save videos to the cloud.');
                       return;

@@ -100,3 +100,13 @@ export async function storageGet(relKey: string): Promise<{ key: string; url: st
     url: await buildDownloadUrl(baseUrl, key, apiKey),
   };
 }
+
+/**
+ * The managed storage proxy exposes upload/download, but no object deletion API.
+ * Keep rollback failures explicit: dropping a DB key is not physical cleanup.
+ * Replace this helper with an authenticated proxy call only when a supported
+ * deletion contract is available; never guess an endpoint or use download URLs.
+ */
+export async function storageDelete(_relKey: string): Promise<void> {
+  throw new Error("Storage cleanup unavailable: the managed storage proxy does not expose object deletion");
+}

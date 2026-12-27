@@ -42,7 +42,7 @@ describe('actual production hologram adapter', () => {
         landmarks: [], motionName: item.name, pathname: `/${page}/sports/${item.subcategory}/${item.motionId}`,
       }));
       expect(markup).toContain(`data-production-mocap="${item.clipId}"`);
-      expect(markup).toContain('Loading RAW mocap');
+      expect(markup).toContain('Loading professional reference motion');
     }
   });
 });

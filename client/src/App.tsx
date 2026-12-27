@@ -2,6 +2,7 @@ import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import NotFound from "@/pages/NotFound";
 import { Route, Switch } from "wouter";
+import { lazy, Suspense } from "react";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { ThemeProvider } from "./contexts/ThemeContext";
 import { AudioProvider } from "./contexts/AudioContext";
@@ -16,11 +17,24 @@ import Community from "./pages/Community";
 import AudioSettings from "./pages/AudioSettings";
 import TermsOfService from "./pages/TermsOfService";
 import PrivacyPolicy from "./pages/PrivacyPolicy";
-import MocapPreview from "./pages/MocapPreview";
 import ReferenceReplay from "./pages/ReferenceReplay";
 
-function Router() {
-  // make sure to consider if you need authentication for certain routes
+// Vite removes this import entirely from production builds, not just its routes.
+const MocapPreview = import.meta.env.DEV
+  ? lazy(() => import("./pages/MocapPreview"))
+  : null;
+
+function DevelopmentMocapPreview() {
+  if (!MocapPreview) return <NotFound />;
+
+  return (
+    <Suspense fallback={<p role="status">Loading development preview…</p>}>
+      <MocapPreview />
+    </Suspense>
+  );
+}
+
+export function Router() {
   return (
     <Switch>
       <Route path={"/"} component={Home} />
@@ -35,9 +49,14 @@ function Router() {
       <Route path={"/settings/audio"} component={AudioSettings} />
       <Route path={"/terms"} component={TermsOfService} />
       <Route path={"/privacy"} component={PrivacyPolicy} />
-      <Route path={"/test/mocap-preview/:motionId"} component={MocapPreview} />
-      <Route path={"/test/mocap-preview"} component={MocapPreview} />
-  
+      {/* Keep these as direct Switch children so Wouter matches their paths. */}
+      {import.meta.env.DEV && (
+        <Route path={"/test/mocap-preview/:motionId"} component={DevelopmentMocapPreview} />
+      )}
+      {import.meta.env.DEV && (
+        <Route path={"/test/mocap-preview"} component={DevelopmentMocapPreview} />
+      )}
+
       <Route path={"/404"} component={NotFound} />
       <Route component={NotFound} />
     </Switch>

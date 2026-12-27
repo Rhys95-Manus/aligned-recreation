@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { createPuntClip, createFieldGoalClip, PUNT_CLIP_DURATION, FIELD_GOAL_CLIP_DURATION } from '@/data/footballKickAnimations';
+import { createHologramLoadAttempt } from '@/lib/hologramLoadAttempt';
 
 export type MotionType = 'football_throw' | 'football_punt' | 'football_fieldgoal' | 'basketball_jumpshot' | 'basketball_dribble' | 'golf_swing' | 'kettlebell' | 'generic';
 
@@ -97,6 +98,8 @@ interface Hologram3DProps {
   };
   onRotationChange?: (angle: number) => void;
   onLoadComplete?: () => void;
+  /** Terminal failure only. Remount with a fresh React key to retry. */
+  onLoadError?: (error: unknown) => void;
 }
 
 const Hologram3D: React.FC<Hologram3DProps> = ({
@@ -109,7 +112,8 @@ const Hologram3D: React.FC<Hologram3DProps> = ({
   repDuration = 3.0,
   metrics,
   onRotationChange,
-  onLoadComplete
+  onLoadComplete,
+  onLoadError
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -125,6 +129,9 @@ const Hologram3D: React.FC<Hologram3DProps> = ({
   const baseRotationRef = useRef<number>(0);
   const [isLoading, setIsLoading] = useState(true);
   const [loadProgress, setLoadProgress] = useState(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const loadCallbacksRef = useRef({ onLoadComplete, onLoadError });
+  loadCallbacksRef.current = { onLoadComplete, onLoadError };
 
   // Touch/mouse drag rotation
   const isDraggingRef = useRef(false);
@@ -137,7 +144,23 @@ const Hologram3D: React.FC<Hologram3DProps> = ({
   // Initialize Scene
   useEffect(() => {
     if (!containerRef.current) return;
+    setIsLoading(true);
+    setLoadProgress(0);
+    setLoadFailed(false);
+    const attempt = createHologramLoadAttempt({
+      onComplete: () => {
+        setIsLoading(false);
+        loadCallbacksRef.current.onLoadComplete?.();
+      },
+      onError: error => {
+        console.error('An error happened loading the model:', error);
+        setIsLoading(false);
+        setLoadFailed(true);
+        loadCallbacksRef.current.onLoadError?.(error);
+      },
+    });
 
+    try {
     const width = containerRef.current.clientWidth;
     const height = containerRef.current.clientHeight;
 
@@ -158,6 +181,7 @@ const Hologram3D: React.FC<Hologram3DProps> = ({
 
     // Renderer
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+    rendererRef.current = renderer;
     renderer.setSize(width, height);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -206,6 +230,8 @@ const Hologram3D: React.FC<Hologram3DProps> = ({
     loader.load(
       modelUrl,
       (gltf: any) => {
+        if (!attempt.isPending()) return;
+        try {
         const model = gltf.scene;
         modelRef.current = model;
 
@@ -380,18 +406,15 @@ const Hologram3D: React.FC<Hologram3DProps> = ({
         }
 
         scene.add(model);
-        setIsLoading(false);
-        if (onLoadComplete) onLoadComplete();
+        attempt.complete();
+        } catch (error) { attempt.fail(error); }
       },
       (xhr: any) => {
-        if (xhr.total > 0) {
+        if (attempt.isPending() && xhr.total > 0) {
           setLoadProgress(Math.round((xhr.loaded / xhr.total) * 100));
         }
       },
-      (error: any) => {
-        console.error('An error happened loading the model:', error);
-        setIsLoading(false);
-      }
+      (error: unknown) => attempt.fail(error)
     );
 
     // Render loop — only renders, does NOT advance the mixer (that's done via playbackProgress)
@@ -428,6 +451,7 @@ const Hologram3D: React.FC<Hologram3DProps> = ({
 
     // Cleanup
     return () => {
+      attempt.cancel();
       cancelAnimationFrame(animationFrameRef.current);
       el.removeEventListener('pointerdown', onPointerDown);
       el.removeEventListener('pointermove', onPointerMove);
@@ -441,7 +465,18 @@ const Hologram3D: React.FC<Hologram3DProps> = ({
       rendererRef.current?.dispose();
       mixerRef.current = null;
       actionRef.current = null;
+      modelRef.current = null;
+      bonesRef.current.clear();
+      rendererRef.current = null;
     };
+    } catch (error) {
+      attempt.fail(error);
+      cancelAnimationFrame(animationFrameRef.current);
+      rendererRef.current?.domElement.remove();
+      rendererRef.current?.dispose();
+      rendererRef.current = null;
+      return () => attempt.cancel();
+    }
   }, [modelUrl, motionType]);
 
   // Sync built-in animation to replay timeline via playbackProgress (0.0–1.0)
@@ -596,10 +631,13 @@ const Hologram3D: React.FC<Hologram3DProps> = ({
       {isLoading && (
         <div className="absolute inset-0 flex items-center justify-center bg-black/50 z-10">
           <div className="text-cyan-400 font-mono text-lg animate-pulse">
-            LOADING HOLOGRAM {loadProgress}%
+            Loading professional reference motion… {loadProgress}%
           </div>
         </div>
       )}
+      {loadFailed && <div role="alert" className="absolute inset-0 flex items-center justify-center bg-[#0a0e27] p-4 text-center text-sm text-gray-300 z-10">
+        Professional reference motion could not be loaded.
+      </div>}
     </div>
   );
 };

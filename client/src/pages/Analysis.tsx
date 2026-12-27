@@ -14,6 +14,8 @@ import { type FrameMetrics } from "@/data/phaseCoaching";
 import VoiceCommandOverlay from "@/components/VoiceCommandOverlay";
 import { useAudio } from "@/contexts/AudioContext";
 import MotionReferencePanel from "@/components/MotionReferencePanel";
+import TrackingFailure from "@/components/TrackingFailure";
+import { createCaptureFinalizer, createRecorderUrlOwner, hasValidPoseFrames } from "@/lib/captureSafety";
 
 // Detailed analysis data structure
 interface DetailedAnalysisData {
@@ -201,8 +203,9 @@ export default function Analysis() {
     if (completedReps.length > 0 && completedReps.length >= selectedRepsRef.current) {
       console.log(`🎯 useEffect detected all ${selectedRepsRef.current} reps complete. Triggering stopAndScore...`);
       // Small timeout to ensure state is settled
+      const captureId = captureFinalizerRef.current.currentId();
       const timer = setTimeout(() => {
-        stopAndScore();
+        stopAndScore(captureId);
       }, 500); // Reduced delay for instant transition
       return () => clearTimeout(timer);
     }
@@ -256,6 +259,23 @@ export default function Analysis() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const [recordedVideoUrl, setRecordedVideoUrl] = useState<string | null>(null);
+  const recorderUrlOwnerRef = useRef(createRecorderUrlOwner());
+  const captureFinalizerRef = useRef(createCaptureFinalizer());
+  const [trackingFailed, setTrackingFailed] = useState(false);
+
+  useEffect(() => {
+    const owner = recorderUrlOwnerRef.current;
+    owner.activate();
+    return () => {
+      owner.dispose();
+      const recorder = mediaRecorderRef.current;
+      if (recorder) {
+        recorder.onstop = null;
+        recorder.ondataavailable = null;
+        if (recorder.state !== 'inactive') recorder.stop();
+      }
+    };
+  }, []);
   
   // Voice feedback
   // const { audioEnabled, selectedVoice } = useAudio(); // Moved to top level for volume access
@@ -307,19 +327,22 @@ export default function Analysis() {
             // Start video recording
             if (stream) {
               try {
+                const captureId = captureFinalizerRef.current.currentId();
                 recordedChunksRef.current = [];
+                const chunks: Blob[] = [];
                 const mediaRecorder = new MediaRecorder(stream, { mimeType: 'video/webm' });
                 
                 mediaRecorder.ondataavailable = (event) => {
                   if (event.data.size > 0) {
-                    recordedChunksRef.current.push(event.data);
+                    chunks.push(event.data);
                   }
                 };
                 
                 mediaRecorder.onstop = () => {
-                  const blob = new Blob(recordedChunksRef.current, { type: 'video/webm' });
-                  const url = URL.createObjectURL(blob);
-                  setRecordedVideoUrl(url);
+                  if (captureId !== captureFinalizerRef.current.currentId() || !hasValidPoseFrames(recordedFramesRef.current)) return;
+                  const blob = new Blob(chunks, { type: 'video/webm' });
+                  const url = recorderUrlOwnerRef.current.replace(blob);
+                  if (url) setRecordedVideoUrl(url);
                   console.log('🎥 Video recording saved:', url);
                 };
                 
@@ -1183,6 +1206,10 @@ export default function Analysis() {
   };
   
   const startCapture = () => {
+    captureFinalizerRef.current.begin();
+    setTrackingFailed(false);
+    recorderUrlOwnerRef.current.clear();
+    setRecordedVideoUrl(null);
     // Reset peak values at start of capture
     peakHipRotation.current = 0;
     peakRightElbowAngle.current = 0;
@@ -1230,7 +1257,9 @@ export default function Analysis() {
     return "Practice the motion slowly with focus on form (10 reps)";
   };
 
-  const stopAndScore = async () => {
+  const stopAndScore = async (captureId = captureFinalizerRef.current.currentId()) => {
+    // Claim synchronously before stopping the recorder or changing React state.
+    if (!captureFinalizerRef.current.claim(captureId)) return;
     console.log('🛑 stopAndScore function called! sessionState:', sessionState);
     isCapturingRef.current = false; // Stop peak tracking
     console.log('⏹️ Stopped capture - isCapturingRef set to:', isCapturingRef.current);
@@ -1241,6 +1270,14 @@ export default function Analysis() {
       console.log('🎥 MediaRecorder stopped');
     }
     
+    if (!hasValidPoseFrames(recordedFramesRef.current)) {
+      setDetailedAnalysis(null);
+      setShowDetailedAnalysis(false);
+      setTrackingFailed(true);
+      setSessionState('complete');
+      return;
+    }
+
     // speak("Here's your detailed analysis"); // Removed to prevent double speech
     
     // Get professional reference for this motion
@@ -1513,7 +1550,8 @@ export default function Analysis() {
     
     // Award points
     const points = analysis.overallScore;
-    const newTotal = totalPoints + points;
+    const storedTotal = Number(localStorage.getItem('totalPoints') || '0');
+    const newTotal = (Number.isFinite(storedTotal) ? storedTotal : totalPoints) + points;
     setTotalPoints(newTotal);
     localStorage.setItem('totalPoints', newTotal.toString());
     
@@ -1522,7 +1560,8 @@ export default function Analysis() {
   };
   
   const resetSession = () => {
-    setSessionState('idle');
+    setSessionState(cameraActive && poseInitialized ? 'ready' : 'idle');
+    setTrackingFailed(false);
     setShowDetailedAnalysis(false);
     setDetailedAnalysis(null);
     setLandmarksDetected(0);
@@ -1606,6 +1645,8 @@ export default function Analysis() {
           </div>
 
           <MotionReferencePanel motionName={motionName} />
+
+          {trackingFailed && <div className="mb-4"><TrackingFailure onRetry={resetSession} /></div>}
 
           {/* Video Feed and Detection Status */}
           <div className="flex flex-col lg:flex-row gap-4 mb-4">

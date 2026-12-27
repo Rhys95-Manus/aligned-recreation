@@ -1,4 +1,4 @@
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { InsertUser, users, sessions, InsertSession, userSettings, InsertUserSettings } from "../drizzle/schema";
 import { ENV } from './_core/env';
@@ -136,14 +136,21 @@ export async function deleteSession(sessionId: number, userId: number) {
   return true;
 }
 
-export async function updateSessionVideo(sessionId: number, videoUrl: string, videoKey: string) {
+export async function updateSessionVideo(
+  sessionId: number,
+  userId: number,
+  videoUrl: string,
+  videoKey: string
+): Promise<boolean> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db
+  const result = await db
     .update(sessions)
     .set({ videoUrl, videoKey })
-    .where(eq(sessions.id, sessionId));
+    .where(and(eq(sessions.id, sessionId), eq(sessions.userId, userId)));
+
+  return result[0].affectedRows === 1;
 }
 
 // ─── User Settings Queries ──────────────────────────────────────────

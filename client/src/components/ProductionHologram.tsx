@@ -7,18 +7,21 @@ import type { MocapClipConfig } from '@/data/mocapClips';
 import { resolveProductionMocap, rawMocapTime } from '@/lib/productionMocap';
 import { prepareMocapClip } from '@/lib/mocapPipeline';
 import { applyMocapHologramLook, configureMocapHologramScene } from '@/lib/mocapHologramLook';
+import { createHologramLoadAttempt } from '@/lib/hologramLoadAttempt';
 
 type LegacyProps = ComponentProps<typeof Hologram3D>;
 type Props = LegacyProps & { motionName: string; pathname?: string; category?: string; subcategory?: string };
 
-/** No legacy changes: every unmapped motion and failed asset uses the original component. */
+/** Unmapped motions and failed RAW assets keep the legacy playback path.
+ * onLoadError reports only terminal legacy/fallback failure; a fresh React key retries RAW too.
+ */
 export default function ProductionHologram({ motionName, pathname, category, subcategory, ...legacy }: Props) {
   const clip = resolveProductionMocap(motionName, pathname ?? window.location.pathname, category, subcategory);
   const [failedClip, setFailedClip] = useState<string | null>(null);
   if (!clip) return <Hologram3D {...legacy} />;
   if (failedClip === clip.id) return <>
     <Hologram3D {...legacy} />
-    <span role="status" data-mocap-fallback={clip.id} className="absolute bottom-2 left-2 right-2 rounded bg-black/80 px-2 py-1 text-xs text-amber-300">Mocap unavailable — showing the original reference animation.</span>
+    <span role="status" data-mocap-fallback={clip.id} className="absolute bottom-2 left-2 right-2 rounded bg-black/80 px-2 py-1 text-xs text-amber-300">Professional reference motion is using an alternate animation.</span>
   </>;
   return <RawProductionHologram key={clip.id} config={clip} {...legacy} onFailure={() => setFailedClip(clip.id)} />;
 }
@@ -60,11 +63,17 @@ function RawProductionHologram(props: LegacyProps & { config: MocapClipConfig; o
     let target: THREE.Object3D | undefined;
     const assets = new Set<THREE.Object3D>();
     const observers: (() => void)[] = [];
-    const fail = (error: unknown) => {
-      if (cancelled) return;
-      console.warn(`[ProductionMocap] ${props.config.id} failed; using the unchanged legacy hologram.`, error);
-      latest.current.onFailure();
-    };
+    const attempt = createHologramLoadAttempt({
+      onComplete: () => {
+        setLoaded(true);
+        latest.current.onLoadComplete?.();
+      },
+      onError: error => {
+        console.warn(`[ProductionMocap] ${props.config.id} failed; using the unchanged legacy hologram.`, error);
+        latest.current.onFailure();
+      },
+    });
+    const fail = (error: unknown) => attempt.fail(error);
     try {
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, preserveDrawingBuffer: true });
       renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -136,10 +145,10 @@ function RawProductionHologram(props: LegacyProps & { config: MocapClipConfig; o
       });
       void (async () => {
         const gltf = await new GLTFLoader().loadAsync(props.config.targetModel);
-        if (cancelled) { disposeObject(gltf.scene); return; }
+        if (!attempt.isPending()) { disposeObject(gltf.scene); return; }
         assets.add(gltf.scene);
         const fbx = await new FBXLoader().loadAsync(props.config.fbxUrl);
-        if (cancelled) { disposeObject(fbx); return; }
+        if (!attempt.isPending()) { disposeObject(fbx); return; }
         assets.add(fbx);
         // Retarget the untouched meter-scale target BEFORE display scaling.
         const box = new THREE.Box3().setFromObject(gltf.scene);
@@ -165,11 +174,11 @@ function RawProductionHologram(props: LegacyProps & { config: MocapClipConfig; o
         display.add(gltf.scene);
         pivot.add(display);
         applyMocapHologramLook(gltf.scene);
-        setLoaded(true);
-        latest.current.onLoadComplete?.();
+        attempt.complete();
       })().catch(fail);
     } catch (error) { fail(error); }
     return () => {
+      attempt.cancel();
       cancelled = true;
       cancelAnimationFrame(frame);
       observers.forEach(disconnect => disconnect());
@@ -182,6 +191,6 @@ function RawProductionHologram(props: LegacyProps & { config: MocapClipConfig; o
   }, [props.config]);
 
   return <div ref={containerRef} className="absolute inset-0" data-production-mocap={props.config.id}>
-    {!loaded && <div className="absolute inset-0 flex items-center justify-center text-cyan-400 bg-[#0a0e27]">Loading RAW mocap…</div>}
+    {!loaded && <div className="absolute inset-0 flex items-center justify-center text-cyan-400 bg-[#0a0e27]">Loading professional reference motion…</div>}
   </div>;
 }

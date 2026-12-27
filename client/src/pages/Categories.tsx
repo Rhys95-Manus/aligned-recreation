@@ -1,11 +1,9 @@
 import Header from "@/components/Header";
 import { Button } from "@/components/ui/button";
-import { useState } from "react";
 import { useLocation } from "wouter";
 import { categoriesData } from "@/lib/motionsData";
 
 export default function Categories() {
-  const [audioOn, setAudioOn] = useState(true);
   const [, setLocation] = useLocation();
 
   return (
@@ -47,11 +45,6 @@ export default function Categories() {
           ))}
         </div>
       </main>
-
-      {/* Fixed bottom-right badge */}
-      <div className="fixed bottom-6 right-6 bg-white text-black px-4 py-2 rounded-full text-sm font-medium flex items-center gap-2 shadow-lg">
-        <span>✎</span> Tweak
-      </div>
     </div>
   );
 }

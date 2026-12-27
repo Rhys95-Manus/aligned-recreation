@@ -1,5 +1,6 @@
 import Header from "@/components/Header";
 import { Button } from "@/components/ui/button";
+import { useState } from "react";
 import { useLocation } from "wouter";
 
 const monthlyPlans = [
@@ -68,8 +69,35 @@ const lifetimeDeals = [
   },
 ];
 
+/** Local acknowledgement only; there is no purchase or waitlist submission. */
+export function PricingPlanAction({
+  planName,
+  selectedPlan,
+  onSelect,
+  className,
+}: {
+  planName: string;
+  selectedPlan: string | null;
+  onSelect: (planName: string) => void;
+  className: string;
+}) {
+  return (
+    <div className="mt-auto">
+      <Button className={`${className} h-auto whitespace-normal`} onClick={() => onSelect(planName)}>
+        Coming soon — {planName}
+      </Button>
+      <p role="status" aria-live="polite" aria-atomic="true" className="text-sm text-slate-300 mt-3">
+        {selectedPlan === planName
+          ? `${planName} is coming soon. No purchase was made, and you have not been added to a waitlist.`
+          : null}
+      </p>
+    </div>
+  );
+}
+
 export default function Pricing() {
   const [, setLocation] = useLocation();
+  const [selectedPlan, setSelectedPlan] = useState<string | null>(null);
 
   return (
     <div className="min-h-screen bg-[#0a0e1a] text-slate-100">
@@ -88,11 +116,12 @@ export default function Pricing() {
         {/* Page Header */}
         <div className="text-center mb-12">
           <h1 className="text-4xl md:text-5xl font-bold mb-3">
-            Simple, Transparent Pricing
+            Pricing — Coming Soon
           </h1>
           <p className="text-lg text-slate-400 max-w-2xl mx-auto">
-            Choose the plan that fits your training. Upgrade, downgrade, or
-            cancel anytime.
+            Preview our planned pricing. Subscriptions and lifetime plans are not
+            available to purchase yet. No checkout or waitlist signup is available
+            on this page.
           </p>
         </div>
 
@@ -114,7 +143,7 @@ export default function Pricing() {
               >
                 {plan.highlight && (
                   <span className="absolute -top-3 left-1/2 -translate-x-1/2 bg-cyan-500 text-black text-xs font-bold px-4 py-1 rounded-full uppercase tracking-wide">
-                    Most Popular
+                    Featured Plan
                   </span>
                 )}
 
@@ -142,18 +171,16 @@ export default function Pricing() {
                   ))}
                 </ul>
 
-                <Button
+                <PricingPlanAction
+                  planName={plan.name}
+                  selectedPlan={selectedPlan}
+                  onSelect={setSelectedPlan}
                   className={`w-full py-5 text-base font-semibold rounded-xl ${
                     plan.highlight
                       ? "bg-cyan-500 hover:bg-cyan-600 text-black"
                       : "bg-slate-700 hover:bg-slate-600 text-white"
                   }`}
-                  onClick={() =>
-                    console.log(`Selected monthly: ${plan.name}`)
-                  }
-                >
-                  Get {plan.name}
-                </Button>
+                />
               </div>
             ))}
           </div>
@@ -161,10 +188,10 @@ export default function Pricing() {
 
         {/* ─── Lifetime Deals ─── */}
         <section>
-          {/* Urgency badge */}
+          {/* Availability badge */}
           <div className="text-center mb-6">
             <span className="inline-block bg-amber-500/15 border border-amber-500/40 text-amber-400 text-xs font-bold uppercase tracking-widest px-5 py-2 rounded-full">
-              Pre-Launch Special &mdash; Price goes up at launch
+              Planned Lifetime Access — Coming Soon
             </span>
           </div>
 
@@ -172,8 +199,8 @@ export default function Pricing() {
             Lifetime Deals
           </h2>
           <p className="text-center text-slate-400 max-w-xl mx-auto mb-10">
-            Lock in lifetime access before we launch &mdash; pricing increases
-            once we go live.
+            Explore the proposed one-time plans below. You cannot reserve or
+            purchase lifetime access yet.
           </p>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
@@ -198,18 +225,15 @@ export default function Pricing() {
                     </span>
                   </div>
                   <p className="text-sm text-amber-400/80 mb-8">
-                    Equivalent to ~{monthsSaved} months &mdash; then it&apos;s
-                    free forever
+                    Proposed price equivalent to ~{monthsSaved} monthly payments
                   </p>
 
-                  <Button
-                    className="w-full py-5 text-base font-semibold rounded-xl bg-amber-500 hover:bg-amber-600 text-black mt-auto"
-                    onClick={() =>
-                      console.log(`Selected lifetime: ${deal.name}`)
-                    }
-                  >
-                    Lock In {deal.name}
-                  </Button>
+                  <PricingPlanAction
+                    planName={deal.name}
+                    selectedPlan={selectedPlan}
+                    onSelect={setSelectedPlan}
+                    className="w-full py-5 text-base font-semibold rounded-xl bg-amber-500 hover:bg-amber-600 text-black"
+                  />
                 </div>
               );
             })}
@@ -217,8 +241,9 @@ export default function Pricing() {
         </section>
 
         <p className="text-slate-500 text-xs text-center mt-16">
-          All prices in USD. Subscriptions can be cancelled anytime. Lifetime
-          deals are a one-time payment with no recurring charges.
+          Proposed prices are in USD and may change before launch. Plans are
+          coming soon; this preview does not create a subscription, purchase,
+          reservation, or waitlist signup.
         </p>
       </main>
 
