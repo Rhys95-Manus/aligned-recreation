@@ -13,6 +13,7 @@ import LiveCoachingOverlay from "@/components/LiveCoachingOverlay";
 import { type FrameMetrics } from "@/data/phaseCoaching";
 import VoiceCommandOverlay from "@/components/VoiceCommandOverlay";
 import { useAudio } from "@/contexts/AudioContext";
+import MotionReferencePanel from "@/components/MotionReferencePanel";
 
 // Detailed analysis data structure
 interface DetailedAnalysisData {
@@ -1603,6 +1604,8 @@ export default function Analysis() {
             <h1 className="text-3xl font-bold mb-2">{motionName}</h1>
             <p className="text-gray-400">{motionDescription}</p>
           </div>
+
+          <MotionReferencePanel motionName={motionName} />
 
           {/* Video Feed and Detection Status */}
           <div className="flex flex-col lg:flex-row gap-4 mb-4">

@@ -17,6 +17,7 @@ import AudioSettings from "./pages/AudioSettings";
 import TermsOfService from "./pages/TermsOfService";
 import PrivacyPolicy from "./pages/PrivacyPolicy";
 import MocapPreview from "./pages/MocapPreview";
+import ReferenceReplay from "./pages/ReferenceReplay";
 
 function Router() {
   // make sure to consider if you need authentication for certain routes
@@ -27,6 +28,7 @@ function Router() {
       <Route path={"/subcategories/:categoryId"} component={Subcategories} />
       <Route path={"/motions/:categoryId/:subcategoryId"} component={Motions} />
       <Route path={"/analysis/:categoryId/:subcategoryId/:motionId"} component={Analysis} />
+      <Route path={"/replay/:categoryId/:subcategoryId/:motionId"} component={ReferenceReplay} />
       <Route path={"/pricing"} component={Pricing} />
       <Route path={"/history"} component={SessionHistory} />
       <Route path={"/community"} component={Community} />

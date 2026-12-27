@@ -6,7 +6,9 @@ import { POSE_CONNECTIONS } from "@mediapipe/pose";
 import { generateProfessionalMotion, getPhaseForFrame, ProfessionalFrame } from "../utils/professionalMotionGenerator";
 import { detectThrowingPhase, getPhaseMiddleFrame, type MotionPhase } from "../utils/phaseDetection";
 import { calculateRotation, formatWeightDistribution, formatSpineAngle, formatRotationAngle, formatRotationWithSide } from "../utils/rotationCalculations";
-import Hologram3D, { detectMotionType } from "../components/Hologram3D";
+import { detectMotionType } from "../components/Hologram3D";
+import ProductionHologram from "../components/ProductionHologram";
+import { resolveProductionMocap } from "@/lib/productionMocap";
 import { useCloudStorage } from "@/hooks/useCloudStorage";
 
 interface ReplayProps {
@@ -43,9 +45,11 @@ interface ReplayProps {
   detailedAnalysis?: any; // Optional detailed analysis data
   selectedReps?: number; // Number of reps user selected for workout mode
   videoUrl?: string | null; // URL of the recorded video
+  referenceOnly?: boolean; // Explicit transport-only entry: no athlete data or score.
 }
 
-export default function Replay({ recordedFrames, professionalReference, motionName, onBack, detailedAnalysis, selectedReps = 1, videoUrl }: ReplayProps) {
+export default function Replay({ recordedFrames, professionalReference, motionName, onBack, detailedAnalysis, selectedReps = 1, videoUrl, referenceOnly = false }: ReplayProps) {
+  const rawMocap = resolveProductionMocap(motionName, window.location.pathname);
   const cloudStorage = useCloudStorage();
   const userCanvasRef = useRef<HTMLCanvasElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -1125,6 +1129,7 @@ export default function Replay({ recordedFrames, professionalReference, motionNa
             <Button onClick={onBack} variant="outline" className="text-sm md:text-base">
               ← Back to Analysis
             </Button>
+            {!referenceOnly && <>
             <Button onClick={handleSaveSession} className="bg-green-600 hover:bg-green-700 text-sm md:text-base">
               💾 Save Session
             </Button>
@@ -1163,6 +1168,7 @@ export default function Replay({ recordedFrames, professionalReference, motionNa
                 <>📤 Share Video</>
               )}
             </Button>
+            </>}
             <Button onClick={() => window.location.href = '/history'} variant="outline" className="!border-2 !border-purple-400 !text-purple-400 hover:bg-purple-400/10 text-sm md:text-base">
               📊 History
             </Button>
@@ -1199,6 +1205,8 @@ export default function Replay({ recordedFrames, professionalReference, motionNa
             )}
           </div>
         </div>
+        {referenceOnly && <p className="mb-4 text-cyan-300" role="note">Reference-only Replay — no athlete recording, metrics, or score. These controls inspect the production hologram.</p>}
+        {rawMocap && <p className="mb-4 text-sm text-gray-400">RAW licensed mocap · {rawMocap.id}. No metric correction. Captured right-handed / right-footed sequence. Existing metric comparisons below are reference values, not measurements of this animation.</p>}
         
         {/* Save Confirmation Modal */}
         {showSaveConfirmation && (
@@ -1241,8 +1249,9 @@ export default function Replay({ recordedFrames, professionalReference, motionNa
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
           {/* User Motion */}
           <div className="bg-[#1a1f2e] rounded-lg p-4">
-            <h2 className="text-xl font-bold mb-2 text-green-400">Your Motion</h2>
+            <h2 className="text-xl font-bold mb-2 text-green-400">{referenceOnly ? 'No Athlete Recording' : 'Your Motion'}</h2>
             <div className="relative bg-black rounded-lg overflow-hidden" style={{ aspectRatio: '4/3' }}>
+              {referenceOnly && <p className="absolute inset-0 flex items-center justify-center text-gray-400">Reference-only inspection</p>}
               {videoUrl ? (
                 <video
                   ref={videoRef}
@@ -1268,6 +1277,7 @@ export default function Replay({ recordedFrames, professionalReference, motionNa
                 <h2 className="text-xl font-bold text-pink-400">Professional Reference</h2>
                 <Button 
                   onClick={() => setIsRightHanded(!isRightHanded)} 
+                  disabled={!!rawMocap}
                   variant="outline" 
                   size="sm"
                   className="text-xs"
@@ -1295,7 +1305,8 @@ export default function Replay({ recordedFrames, professionalReference, motionNa
               </div>
             </div>
             <div className="relative bg-black rounded-lg overflow-hidden" style={{ aspectRatio: '4/3' }}>
-              <Hologram3D
+              <ProductionHologram
+                motionName={motionName}
                 landmarks={proFrame?.landmarks || []}
                 rotationAngle={rotationAngle}
                 isRightHanded={isRightHanded}
@@ -1513,7 +1524,7 @@ export default function Replay({ recordedFrames, professionalReference, motionNa
         </div>
         
         {/* Real-Time Metrics */}
-        {currentMetrics && professionalFrames[currentFrameIndex] && (
+        {!referenceOnly && currentMetrics && professionalFrames[currentFrameIndex] && (
           <div className="bg-[#1a1f2e] rounded-lg p-6">
             <div className="flex items-center justify-between mb-4">
               <h2 className="text-2xl font-bold">Real-Time Metrics (Frame {currentFrameIndex + 1}/{recordedFrames.length})</h2>
@@ -1917,4 +1928,3 @@ function MetricCard({ title, yours, pro, unit, yoursFormatted, proFormatted }: {
     </div>
   );
 }
-
